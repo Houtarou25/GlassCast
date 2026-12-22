@@ -29,6 +29,7 @@ jobs:
           sub(m, 'import androidx.activity.compose.setContent', '''import androidx.activity.compose.setContent
           import androidx.compose.foundation.layout.*
           import androidx.compose.material3.*
+          import androidx.compose.material3.AlertDialog
           import androidx.compose.runtime.*
           import androidx.compose.ui.*
           import androidx.compose.ui.unit.dp
@@ -61,6 +62,133 @@ jobs:
           ''')
           PY
           python3 patch.py && rm patch.py
+      - name: Add live streaming
+        working-directory: src/samples/CameraAccess
+        run: |
+          cat > live.py <<'PY'
+          import pathlib
+          def sub(f, old, new):
+              p = pathlib.Path(f); s = p.read_text()
+              assert old in s, (f, old)
+              p.write_text(s.replace(old, new, 1))
+          J = 'app/src/main/java/com/meta/wearable/dat/externalsampleapps/cameraaccess/'
+          M = 'app/src/main/AndroidManifest.xml'
+          sub('settings.gradle.kts', 'dependencyResolutionManagement', 'dependencyResolutionManagement')
+          sub('settings.gradle.kts', 'google()\n    mavenCentral()\n  }\n}\n\nrootProject', 'google()\n    mavenCentral()\n    maven("https://jitpack.io")\n  }\n}\n\nrootProject')
+          sub('app/build.gradle.kts', 'dependencies {', 'dependencies {\n  implementation("com.github.pedroSG94.RootEncoder:library:2.8.2")')
+          perms = ''.join(f'<uses-permission android:name="android.permission.{n}" />\n    ' for n in
+              ['RECORD_AUDIO', 'FOREGROUND_SERVICE', 'FOREGROUND_SERVICE_MEDIA_PROJECTION', 'FOREGROUND_SERVICE_MICROPHONE'])
+          sub(M, '<application', perms + '<application')
+          sub(M, '</application>', '<service android:name=".LiveService" android:exported="false" android:foregroundServiceType="mediaProjection|microphone" />\n    </application>')
+          sub(J+'MainActivity.kt', '.padding(top = 56.dp))', '.padding(top = 56.dp))\n                LiveOverlay()')
+          pathlib.Path(J+'Live.kt').write_text("""
+          package com.meta.wearable.dat.externalsampleapps.cameraaccess
+          import android.app.*
+          import android.content.*
+          import android.media.projection.MediaProjectionManager
+          import android.os.*
+          import android.widget.Toast
+          import androidx.activity.compose.rememberLauncherForActivityResult
+          import androidx.activity.result.contract.ActivityResultContracts.*
+          import androidx.compose.foundation.clickable
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.material3.*
+          import androidx.compose.material3.AlertDialog
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.*
+          import androidx.compose.ui.platform.LocalContext
+          import androidx.compose.ui.text.input.PasswordVisualTransformation
+          import androidx.compose.ui.unit.*
+          import com.pedro.common.ConnectChecker
+          import com.pedro.encoder.input.sources.audio.MicrophoneSource
+          import com.pedro.encoder.input.sources.video.*
+          import com.pedro.library.generic.GenericStream
+          import kotlinx.coroutines.delay
+
+          object Live { var on by mutableStateOf(false) }
+
+          class LiveService : Service(), ConnectChecker {
+            private var stream: GenericStream? = null
+            override fun onBind(i: Intent?): IBinder? = null
+            override fun onStartCommand(i: Intent?, flags: Int, id: Int): Int {
+              if (i == null || i.action == "stop") { stopSelf(); return START_NOT_STICKY }
+              getSystemService(NotificationManager::class.java).createNotificationChannel(
+                  NotificationChannel("live", "Live", NotificationManager.IMPORTANCE_LOW))
+              startForeground(77, Notification.Builder(this, "live")
+                  .setSmallIcon(android.R.drawable.presence_video_online).setContentTitle("GlassCast is live").build())
+              try {
+                val projection = getSystemService(MediaProjectionManager::class.java)
+                    .getMediaProjection(Activity.RESULT_OK, i.getParcelableExtra<Intent>("data")!!)!!
+                val s = GenericStream(this, this, NoVideoSource(), MicrophoneSource())
+                stream = s
+                check(s.prepareVideo(720, 1280, 2_500_000) && s.prepareAudio(44100, true, 128_000))
+                s.changeVideoSource(ScreenSource(this, projection))
+                s.startStream(i.getStringExtra("url")!!)
+                Live.on = true
+              } catch (e: Exception) { fail("Could not start: " + e.message) }
+              return START_NOT_STICKY
+            }
+            private fun fail(msg: String) {
+              Handler(Looper.getMainLooper()).post { Toast.makeText(this, msg, Toast.LENGTH_LONG).show(); stopSelf() }
+            }
+            override fun onDestroy() { stream?.release(); stream = null; Live.on = false }
+            override fun onConnectionStarted(url: String) {}
+            override fun onConnectionSuccess() {}
+            override fun onConnectionFailed(reason: String) = fail("Live failed: " + reason)
+            override fun onDisconnect() {}
+            override fun onAuthError() = fail("Check your stream key")
+            override fun onAuthSuccess() {}
+          }
+
+          @Composable
+          fun LiveOverlay() {
+            val ctx = LocalContext.current
+            val prefs = remember { ctx.getSharedPreferences("live", Context.MODE_PRIVATE) }
+            var open by remember { mutableStateOf(false) }
+            var name by remember { mutableStateOf(prefs.getString("name", "Twitch")!!) }
+            val servers = mapOf("Twitch" to "rtmp://live.twitch.tv/app", "YouTube" to "rtmps://a.rtmps.youtube.com/live2", "Kick" to "", "Custom" to "")
+            var server by remember { mutableStateOf(prefs.getString(name + "s", servers[name])!!) }
+            var key by remember { mutableStateOf(prefs.getString(name + "k", "")!!) }
+            var sticker by remember { mutableStateOf("") }
+            var seconds by remember { mutableIntStateOf(0) }
+            LaunchedEffect(Live.on) { seconds = 0; while (Live.on) { delay(1000); seconds++ } }
+            LaunchedEffect(sticker) { delay(2500); sticker = "" }
+            val capture = rememberLauncherForActivityResult(StartActivityForResult()) { r ->
+              if (r.resultCode == Activity.RESULT_OK) ctx.startForegroundService(Intent(ctx, LiveService::class.java)
+                  .putExtra("data", r.data).putExtra("url", server.trim().trimEnd('/') + "/" + key.trim()))
+            }
+            val mic = rememberLauncherForActivityResult(RequestPermission()) { ok ->
+              if (ok) capture.launch(ctx.getSystemService(MediaProjectionManager::class.java).createScreenCaptureIntent())
+            }
+            Box(Modifier.fillMaxSize().navigationBarsPadding()) {
+              Text(sticker, fontSize = 56.sp, modifier = Modifier.align(Alignment.Center))
+              Column(Modifier.align(Alignment.CenterEnd).padding(8.dp), horizontalAlignment = Alignment.End) {
+                listOf("🔥", "😂", "💀", "W 🏆").forEach { e ->
+                  Text(e, fontSize = 28.sp, modifier = Modifier.clickable { sticker = e }.padding(8.dp))
+                }
+                Button(onClick = { if (Live.on) ctx.stopService(Intent(ctx, LiveService::class.java)) else open = true }) {
+                  Text(if (Live.on) "🔴 %d:%02d · End".format(seconds / 60, seconds % 60) else "Go Live 🚀")
+                }
+              }
+            }
+            if (open) AlertDialog(onDismissRequest = { open = false }, title = { Text("Where we going live? 👀") },
+              text = { Column {
+                servers.keys.chunked(2).forEach { row -> Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                  row.forEach { n -> FilterChip(selected = n == name, label = { Text(n) }, onClick = {
+                    name = n; server = prefs.getString(n + "s", servers[n])!!; key = prefs.getString(n + "k", "")!! }) }
+                } }
+                OutlinedTextField(server, { server = it }, label = { Text("Server URL") }, singleLine = true)
+                OutlinedTextField(key, { key = it }, label = { Text("Stream key") }, singleLine = true,
+                    visualTransformation = PasswordVisualTransformation())
+              } },
+              confirmButton = { Button(enabled = server.startsWith("rtmp") && key.isNotBlank(), onClick = {
+                prefs.edit().putString("name", name).putString(name + "s", server).putString(name + "k", key).apply()
+                open = false; mic.launch(android.Manifest.permission.RECORD_AUDIO)
+              }) { Text("Send it") } })
+          }
+          """)
+          PY
+          python3 live.py && rm live.py
       - name: Build
         working-directory: src/samples/CameraAccess
         run: bash gradlew assembleDebug

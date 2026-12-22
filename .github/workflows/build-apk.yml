@@ -85,6 +85,9 @@ jobs:
           package com.meta.wearable.dat.externalsampleapps.cameraaccess
           import android.app.*
           import android.content.*
+          import android.media.projection.MediaProjectionConfig
+          import androidx.compose.ui.graphics.Color
+          import com.meta.wearable.dat.camera.types.VideoQuality
           import android.media.projection.MediaProjectionManager
           import android.os.*
           import android.widget.Toast
@@ -129,7 +132,7 @@ jobs:
               return START_NOT_STICKY
             }
             private fun fail(msg: String) {
-              Handler(Looper.getMainLooper()).post { Toast.makeText(this, msg, Toast.LENGTH_LONG).show(); stopSelf() }
+              Handler(Looper.getMainLooper()).post { Toast.makeText(this, msg, Toast.LENGTH_LONG).show(); getSharedPreferences("live", MODE_PRIVATE).edit().putString("error", msg).apply(); stopSelf() }
             }
             override fun onDestroy() { stream?.release(); stream = null; Live.on = false }
             override fun onConnectionStarted(url: String) {}
@@ -145,34 +148,52 @@ jobs:
             val ctx = LocalContext.current
             val prefs = remember { ctx.getSharedPreferences("live", Context.MODE_PRIVATE) }
             var open by remember { mutableStateOf(false) }
+            var menu by remember { mutableStateOf(false) }
             var name by remember { mutableStateOf(prefs.getString("name", "Twitch")!!) }
             val servers = mapOf("Twitch" to "rtmp://live.twitch.tv/app", "YouTube" to "rtmps://a.rtmps.youtube.com/live2", "Kick" to "", "Custom" to "")
             var server by remember { mutableStateOf(prefs.getString(name + "s", servers[name])!!) }
             var key by remember { mutableStateOf(prefs.getString(name + "k", "")!!) }
-            var sticker by remember { mutableStateOf("") }
             var seconds by remember { mutableIntStateOf(0) }
             LaunchedEffect(Live.on) { seconds = 0; while (Live.on) { delay(1000); seconds++ } }
-            LaunchedEffect(sticker) { delay(2500); sticker = "" }
+            val qualities = listOf("360p" to VideoQuality.LOW, "504p" to VideoQuality.MEDIUM, "720p" to VideoQuality.HIGH)
+            val manager = ctx.getSystemService(MediaProjectionManager::class.java)
             val capture = rememberLauncherForActivityResult(StartActivityForResult()) { r ->
-              if (r.resultCode == Activity.RESULT_OK) ctx.startForegroundService(Intent(ctx, LiveService::class.java)
-                  .putExtra("data", r.data).putExtra("url", server.trim().trimEnd('/') + "/" + key.trim()))
+              if (r.resultCode == Activity.RESULT_OK) {
+                var base = server.trim().trimEnd('/')
+                if (!base.substringAfter("://").contains('/')) {
+                  if (base.startsWith("rtmps") && !base.substringAfter("://").contains(':')) base += ":443"
+                  base += "/app"
+                }
+                ctx.startForegroundService(Intent(ctx, LiveService::class.java)
+                    .putExtra("data", r.data).putExtra("url", base + "/" + key.trim()))
+              }
             }
             val mic = rememberLauncherForActivityResult(RequestPermission()) { ok ->
-              if (ok) capture.launch(ctx.getSystemService(MediaProjectionManager::class.java).createScreenCaptureIntent())
+              if (ok) capture.launch(if (Build.VERSION.SDK_INT >= 34)
+                  manager.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
+                  else manager.createScreenCaptureIntent())
             }
-            Box(Modifier.fillMaxSize().navigationBarsPadding()) {
-              Text(sticker, fontSize = 56.sp, modifier = Modifier.align(Alignment.Center))
-              Column(Modifier.align(Alignment.CenterEnd).padding(8.dp), horizontalAlignment = Alignment.End) {
-                listOf("🔥", "😂", "💀", "W 🏆").forEach { e ->
-                  Text(e, fontSize = 28.sp, modifier = Modifier.clickable { sticker = e }.padding(8.dp))
-                }
-                Button(onClick = { if (Live.on) ctx.stopService(Intent(ctx, LiveService::class.java)) else open = true }) {
-                  Text(if (Live.on) "🔴 %d:%02d · End".format(seconds / 60, seconds % 60) else "Go Live 🚀")
+            Box(Modifier.fillMaxSize().statusBarsPadding().padding(top = 56.dp)) {
+              Surface(Modifier.align(Alignment.TopCenter), shape = MaterialTheme.shapes.extraLarge, color = Color(0xDD18181B)) {
+                Row(Modifier.padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                  if (!Live.on) Box {
+                    TextButton(onClick = { menu = true }) {
+                      Text("Quality " + qualities.first { it.second == Quality.current }.first, color = Color.White)
+                    }
+                    DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                      qualities.forEach { (label, q) ->
+                        DropdownMenuItem(text = { Text(label) }, onClick = { Quality.current = q; menu = false })
+                      }
+                    }
+                  }
+                  TextButton(onClick = { if (Live.on) ctx.stopService(Intent(ctx, LiveService::class.java)) else open = true }) {
+                    Text(if (Live.on) "● LIVE %d:%02d   End".format(seconds / 60, seconds % 60) else "● Go live", color = Color(0xFFF87171))
+                  }
                 }
               }
             }
-            if (open) AlertDialog(onDismissRequest = { open = false }, title = { Text("Where we going live? 👀") },
-              text = { Column {
+            if (open) AlertDialog(onDismissRequest = { open = false }, title = { Text("Start live stream") },
+              text = { Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 servers.keys.chunked(2).forEach { row -> Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                   row.forEach { n -> FilterChip(selected = n == name, label = { Text(n) }, onClick = {
                     name = n; server = prefs.getString(n + "s", servers[n])!!; key = prefs.getString(n + "k", "")!! }) }
@@ -180,15 +201,48 @@ jobs:
                 OutlinedTextField(server, { server = it }, label = { Text("Server URL") }, singleLine = true)
                 OutlinedTextField(key, { key = it }, label = { Text("Stream key") }, singleLine = true,
                     visualTransformation = PasswordVisualTransformation())
+                prefs.getString("error", null)?.let { Text("Last error: " + it, color = MaterialTheme.colorScheme.error) }
               } },
-              confirmButton = { Button(enabled = server.startsWith("rtmp") && key.isNotBlank(), onClick = {
-                prefs.edit().putString("name", name).putString(name + "s", server).putString(name + "k", key).apply()
+              confirmButton = { Button(enabled = server.trim().startsWith("rtmp") && key.isNotBlank(), onClick = {
+                prefs.edit().remove("error").putString("name", name).putString(name + "s", server).putString(name + "k", key).apply()
                 open = false; mic.launch(android.Manifest.permission.RECORD_AUDIO)
-              }) { Text("Send it") } })
+              }) { Text("Start") } })
           }
           """)
           PY
           python3 live.py && rm live.py
+      - name: Fix mic, save recordings, tidy UI
+        working-directory: src/samples/CameraAccess/app/src/main
+        run: |
+          cat > fix.py <<'PY'
+          import pathlib, re
+          def sub(f, old, new):
+              p = pathlib.Path(f); s = p.read_text()
+              assert old in s, (f, old)
+              p.write_text(s.replace(old, new, 1))
+          J = 'java/com/meta/wearable/dat/externalsampleapps/cameraaccess/'
+          A = J+'stream/AudioInputHandler.kt'
+          sub(A, 'suspend fun prepare(): Boolean {', 'suspend fun prepare(): Boolean {\n    _wasInterrupted.value = false\n    if (true) return true')
+          sub(A, 'if (glassesDevice == null) {', 'if (false) {')
+          sub(A, '!record.setPreferredDevice(glassesDevice)', 'false')
+          sub(A, 'Boolean {\n    repeat(ROUTE_CHECK_ATTEMPTS)', 'Boolean {\n    if (true) return true\n    repeat(ROUTE_CHECK_ATTEMPTS)')
+          sub(A, '              registerRoutingListener(localAudioRecord)\n', '')
+          sub(J+'stream/VideoRecorder.kt', 'val uri = FileProvider.getUriForFile', """runCatching {
+                    val values = android.content.ContentValues().apply {
+                      put("_display_name", "GlassCast_" + System.currentTimeMillis() + ".mp4")
+                      put("mime_type", "video/mp4")
+                      put("relative_path", "Movies/GlassCast")
+                    }
+                    val out = context.contentResolver.insert(
+                        android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)!!
+                    context.contentResolver.openOutputStream(out)!!.use { o -> file.inputStream().use { it.copyTo(o) } }
+                  }.onFailure { Log.e(TAG, "Gallery save failed", it) }
+                  val uri = FileProvider.getUriForFile""")
+          p = pathlib.Path(J+'MainActivity.kt')
+          p.write_text(re.sub(r'\n *QualityPicker\(Modifier\.align.*', '', p.read_text(), count=1))
+          sub('res/values/strings.xml', 'GlassCast ✨', 'GlassCast')
+          PY
+          python3 fix.py && rm fix.py
       - name: Build
         working-directory: src/samples/CameraAccess
         run: bash gradlew assembleDebug

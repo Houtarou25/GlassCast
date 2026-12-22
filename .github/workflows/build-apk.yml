@@ -1,0 +1,70 @@
+name: Build GlassCast APK
+on: workflow_dispatch
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 21 }
+      - name: Get Meta's official sample
+        run: |
+          git clone https://github.com/facebook/meta-wearables-dat-android src
+          git -C src checkout 7209f9c9d57373c36bc7a10d5c90d5f9deb7c4a1
+      - name: Customize
+        working-directory: src/samples/CameraAccess/app/src/main
+        run: |
+          cat > patch.py <<'PY'
+          import pathlib
+          J = 'java/com/meta/wearable/dat/externalsampleapps/cameraaccess/'
+          def sub(f, old, new):
+              p = pathlib.Path(f); s = p.read_text()
+              assert old in s, (f, old)
+              p.write_text(s.replace(old, new, 1))
+          sub('res/values/strings.xml', '>Camera Access<', '>GlassCast ✨<')
+          sub(J+'ui/Theme.kt', '0xFF0064E0', '0xFF8B5CF6')
+          sub(J+'ui/Theme.kt', '0xFF61BC63', '0xFFA3E635')
+          sub(J+'camera/CameraViewModel.kt', 'videoQuality = VideoQuality.MEDIUM',
+              'videoQuality = com.meta.wearable.dat.externalsampleapps.cameraaccess.Quality.current')
+          m = J+'MainActivity.kt'
+          sub(m, 'import androidx.activity.compose.setContent', '''import androidx.activity.compose.setContent
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.*
+          import androidx.compose.ui.unit.dp
+          import com.meta.wearable.dat.camera.types.VideoQuality''')
+          sub(m, 'setContent {', '''setContent {
+                Box(Modifier.fillMaxSize()) {''')
+          sub(m, '::requestRecordAudioPermission,\n      )', '''::requestRecordAudioPermission,
+                )
+                QualityPicker(Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 56.dp))
+                }''')
+          p = pathlib.Path(m)
+          p.write_text(p.read_text() + '''
+          object Quality { var current by mutableStateOf(VideoQuality.MEDIUM) }
+
+          @Composable
+          fun QualityPicker(modifier: Modifier) {
+            Row(modifier, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+              listOf("360p 🥔" to VideoQuality.LOW, "504p 👌" to VideoQuality.MEDIUM,
+                  "720p 🔥" to VideoQuality.HIGH).forEach { (label, q) ->
+                FilterChip(selected = Quality.current == q, onClick = { Quality.current = q },
+                    label = { Text(label) },
+                    colors = FilterChipDefaults.filterChipColors(
+                        containerColor = androidx.compose.ui.graphics.Color(0xCC18181B),
+                        labelColor = androidx.compose.ui.graphics.Color.White,
+                        selectedContainerColor = androidx.compose.ui.graphics.Color(0xFF8B5CF6),
+                        selectedLabelColor = androidx.compose.ui.graphics.Color.White))
+              }
+            }
+          }
+          ''')
+          PY
+          python3 patch.py && rm patch.py
+      - name: Build
+        working-directory: src/samples/CameraAccess
+        run: bash gradlew assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GlassCast-apk
+          path: src/samples/CameraAccess/app/build/outputs/apk/debug/*.apk
